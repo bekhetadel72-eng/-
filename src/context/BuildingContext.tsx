@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import {
   Apartment,
   Deposit,
@@ -28,6 +28,7 @@ import {
   deleteRowFromClientSupabase,
   fetchRowsFromClientSupabase,
   isClientSupabaseConfigured,
+  supabase,
   translateSupabaseError,
   upsertRowsToClientSupabase,
 } from '../lib/supabase';
@@ -268,6 +269,10 @@ export const BuildingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [serverBackups, setServerBackups] = useState<ServerBackupMeta[]>([]);
   const [externalSyncConfig, setExternalSyncConfig] = useState<ExternalSyncConfig | null>(null);
 
+  const skipNextAutoSaveRef = useRef<boolean>(false);
+  const isMutatingRef = useRef<boolean>(false);
+  const lastFetchedSavedAtRef = useRef<string | null>(null);
+
   const clearDbError = () => setDbError(null);
 
   // Core state with local storage fallback
@@ -380,6 +385,7 @@ export const BuildingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   });
 
   const applyFetchedData = (d: BuildingStatePayload) => {
+    skipNextAutoSaveRef.current = true;
     if (d.settings) setSettings(d.settings);
     if (d.apartments && Array.isArray(d.apartments)) setApartments(d.apartments);
     const loadedDeposits: Deposit[] =
@@ -405,7 +411,9 @@ export const BuildingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         reconcileDepositYieldsInLedger(prev, loadedDeposits, loadedSuppressed)
       );
     }
-    setLastSavedAt(d._savedAt || new Date().toISOString());
+    const savedAt = d._savedAt || new Date().toISOString();
+    lastFetchedSavedAtRef.current = savedAt;
+    setLastSavedAt(savedAt);
   };
 
   // Fetch initial data from primary source (Supabase if configured, otherwise server disk)
@@ -525,6 +533,101 @@ export const BuildingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return loadFromPrimaryDatabase();
   };
 
+  // Quiet background sync so any device/browser automatically sees edits made on other devices
+  const isNewerTimestamp = (incoming: string | null | undefined, current: string | null): boolean => {
+    if (!incoming) return false;
+    if (!current) return true;
+    const incomingMs = Date.parse(incoming);
+    const currentMs = Date.parse(current);
+    if (!isNaN(incomingMs) && !isNaN(currentMs)) {
+      return incomingMs > currentMs;
+    }
+    return incoming !== current;
+  };
+
+  const syncFromPrimaryQuietly = async () => {
+    if (!isInitializedFromServer || isMutatingRef.current) return;
+    try {
+      if (isClientSupabaseConfigured) {
+        const rows = await fetchRowsFromClientSupabase(SUPABASE_TABLE);
+        const mapped = rowsToBuildingPayload(rows as any[]);
+        if (mapped && isNewerTimestamp(mapped._savedAt, lastFetchedSavedAtRef.current)) {
+          applyFetchedData(mapped);
+          setSupabaseStatus({
+            configured: true,
+            connected: true,
+            tableName: SUPABASE_TABLE,
+            mode: 'supabase',
+            rowCount: rows.length,
+          });
+          setSyncStatus('synced');
+        }
+        return;
+      }
+
+      const res = await fetch('/api/building-data', { cache: 'no-store' });
+      if (!res.ok) return;
+      const result = await res.json();
+      if (!result.success || !result.data) return;
+      const incomingSavedAt = result.data._savedAt || null;
+      if (isNewerTimestamp(incomingSavedAt, lastFetchedSavedAtRef.current)) {
+        applyFetchedData(result.data);
+        const isServerSupabase = result.source === 'supabase' || Boolean(result.supabaseConfigured);
+        setSupabaseStatus({
+          configured: isServerSupabase,
+          connected: isServerSupabase,
+          tableName: result.tableName || SUPABASE_TABLE,
+          mode: isServerSupabase ? 'supabase' : 'local_disk',
+          rowCount: typeof result.rowCount === 'number' ? result.rowCount : undefined,
+        });
+        setSyncStatus('synced');
+      }
+    } catch {
+      // Ignore silent background polling errors to avoid disrupting active UI
+    }
+  };
+
+  useEffect(() => {
+    if (!isInitializedFromServer) return;
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void syncFromPrimaryQuietly();
+      }
+    };
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    const pollInterval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncFromPrimaryQuietly();
+      }
+    }, 15000);
+
+    let realtimeChannel: any = null;
+    if (isClientSupabaseConfigured && supabase) {
+      realtimeChannel = supabase
+        .channel(`sync-${SUPABASE_TABLE}`)
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: SUPABASE_TABLE },
+          () => {
+            void syncFromPrimaryQuietly();
+          }
+        )
+        .subscribe();
+    }
+
+    return () => {
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      clearInterval(pollInterval);
+      if (realtimeChannel && supabase) {
+        void supabase.removeChannel(realtimeChannel);
+      }
+    };
+  }, [isInitializedFromServer]);
+
   /**
    * حفظ أو تعديل أو حذف سجل في Supabase أولاً قبل تحديث الواجهة (عند تفعيل Supabase)
    */
@@ -538,6 +641,7 @@ export const BuildingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return true;
     }
 
+    isMutatingRef.current = true;
     setIsMutating(true);
     setSyncStatus('saving');
     setDbError(null);
@@ -592,9 +696,12 @@ export const BuildingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
       }
 
+      const savedNow = new Date().toISOString();
+      lastFetchedSavedAtRef.current = savedNow;
       setSyncStatus('synced');
-      setLastSavedAt(new Date().toISOString());
+      setLastSavedAt(savedNow);
       setSupabaseStatus(prev => ({ ...prev, connected: true }));
+      isMutatingRef.current = false;
       setIsMutating(false);
       return true;
     } catch (err: any) {
@@ -603,6 +710,7 @@ export const BuildingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         : err?.message || 'تعذر تنفيذ العملية في قاعدة بيانات Supabase';
       setDbError(msg);
       setSyncStatus('error');
+      isMutatingRef.current = false;
       setIsMutating(false);
       return false;
     }
@@ -670,6 +778,10 @@ export const BuildingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
 
     if (!isInitializedFromServer || supabaseStatus.configured) return;
+    if (skipNextAutoSaveRef.current) {
+      skipNextAutoSaveRef.current = false;
+      return;
+    }
 
     setSyncStatus('saving');
     const timer = setTimeout(() => {
@@ -683,8 +795,10 @@ export const BuildingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         .then(r => r.json())
         .then(res => {
           if (res.success) {
+            const savedNow = new Date().toISOString();
+            lastFetchedSavedAtRef.current = savedNow;
             setSyncStatus('synced');
-            setLastSavedAt(new Date().toISOString());
+            setLastSavedAt(savedNow);
           } else {
             setSyncStatus('error');
           }

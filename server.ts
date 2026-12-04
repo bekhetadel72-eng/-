@@ -430,6 +430,7 @@ app.get('/api/supabase/status', (req, res) => {
 });
 
 app.get('/api/supabase/data', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const { client, tableName, configured } = getServerSupabaseClient();
   if (!configured || !client) {
     return res.status(400).json({
@@ -622,6 +623,7 @@ app.delete('/api/supabase/record/:recordId', async (req, res) => {
 
 // GET /api/building-data - Load saved building data (Supabase primary if configured, else server disk)
 app.get('/api/building-data', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const { client, tableName, configured } = getServerSupabaseClient();
 
   if (configured && client) {

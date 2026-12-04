@@ -145,57 +145,54 @@ export function rowsToBuildingPayload(rows: any[]): BuildingStatePayload | null 
   }
 
   const snapshotRow = rows.find((r) => r?.id === SNAPSHOT_ROW_ID || r?.record_type === 'snapshot');
-  if (snapshotRow && snapshotRow.payload && typeof snapshotRow.payload === 'object') {
-    const p = snapshotRow.payload;
-    return {
-      settings: p.settings,
-      apartments: Array.isArray(p.apartments) ? p.apartments : [],
-      deposits: Array.isArray(p.deposits) ? p.deposits : [],
-      payments: Array.isArray(p.payments) ? p.payments : [],
-      waterLedger: Array.isArray(p.waterLedger) ? p.waterLedger : [],
-      waterAssessments: Array.isArray(p.waterAssessments) ? p.waterAssessments : [],
-      generalLedger: Array.isArray(p.generalLedger) ? p.generalLedger : [],
-      invoices: Array.isArray(p.invoices) ? p.invoices : [],
-      suppressedDepositYieldIds: Array.isArray(p.suppressedDepositYieldIds)
-        ? p.suppressedDepositYieldIds
-        : [],
-      _savedAt: snapshotRow.updated_at || new Date().toISOString(),
-    };
-  }
+  const snapshotUpdatedAt = snapshotRow?.updated_at ? Date.parse(String(snapshotRow.updated_at)) : 0;
 
-  // Fallback: reconstruct from typed rows or flat user-created SQL table rows (title, amount, entry_date, notes)
-  const generalLedger: any[] = [];
-  const waterLedger: any[] = [];
-  const invoices: any[] = [];
-  const deposits: any[] = [];
-  const payments: any[] = [];
-  const apartments: any[] = [];
-  const waterAssessments: any[] = [];
+  const extraGeneralLedger: any[] = [];
+  const extraWaterLedger: any[] = [];
+  const extraInvoices: any[] = [];
+  const extraDeposits: any[] = [];
+  const extraPayments: any[] = [];
+  const extraApartments: any[] = [];
+  const extraWaterAssessments: any[] = [];
+  let maxUpdatedAt = snapshotRow?.updated_at ? String(snapshotRow.updated_at) : '';
 
   rows.forEach((row) => {
     if (!row || typeof row !== 'object') return;
+    if (row.id === SNAPSHOT_ROW_ID || row.record_type === 'snapshot') return;
+
+    const rowUpdatedStr = row.updated_at ? String(row.updated_at) : '';
+    if (rowUpdatedStr && (!maxUpdatedAt || rowUpdatedStr > maxUpdatedAt)) {
+      maxUpdatedAt = rowUpdatedStr;
+    }
+
+    const rowUpdatedMs = rowUpdatedStr ? Date.parse(rowUpdatedStr) : 0;
+    // When snapshotRow exists, only merge individual rows that were updated strictly after snapshotRow
+    if (snapshotRow && snapshotUpdatedAt > 0 && rowUpdatedMs > 0 && rowUpdatedMs <= snapshotUpdatedAt) {
+      return;
+    }
+
     const rType = String(row.record_type || '').trim();
-    const p = row.payload && typeof row.payload === 'object' && Object.keys(row.payload).length > 0
-      ? row.payload
-      : null;
+    const p =
+      row.payload && typeof row.payload === 'object' && Object.keys(row.payload).length > 0
+        ? row.payload
+        : null;
 
     if (rType === 'general_ledger' && p) {
-      generalLedger.push(p);
+      extraGeneralLedger.push(p);
     } else if (rType === 'water_ledger' && p) {
-      waterLedger.push(p);
+      extraWaterLedger.push(p);
     } else if (rType === 'invoice' && p) {
-      invoices.push(p);
+      extraInvoices.push(p);
     } else if (rType === 'deposit' && p) {
-      deposits.push(p);
+      extraDeposits.push(p);
     } else if (rType === 'payment' && p) {
-      payments.push(p);
+      extraPayments.push(p);
     } else if (rType === 'apartment' && p) {
-      apartments.push(p);
+      extraApartments.push(p);
     } else if (rType === 'water_assessment' && p) {
-      waterAssessments.push(p);
-    } else if (row.title || row.amount !== undefined) {
-      // Flat custom row inserted directly in Supabase (e.g., title, amount, entry_date, notes)
-      generalLedger.push({
+      extraWaterAssessments.push(p);
+    } else if (!snapshotRow && (row.title || row.amount !== undefined)) {
+      extraGeneralLedger.push({
         id: String(row.id || `sb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`),
         type: 'expense',
         category: 'other',
@@ -207,14 +204,50 @@ export function rowsToBuildingPayload(rows: any[]): BuildingStatePayload | null 
     }
   });
 
+  const mergeById = (base: any[], extras: any[]) => {
+    if (!extras.length) return base;
+    const map = new Map<string, any>();
+    base.forEach((item) => {
+      if (item && item.id) map.set(String(item.id), item);
+    });
+    extras.forEach((item) => {
+      if (item && item.id) map.set(String(item.id), item);
+    });
+    return Array.from(map.values());
+  };
+
+  if (snapshotRow && snapshotRow.payload && typeof snapshotRow.payload === 'object') {
+    const p = snapshotRow.payload;
+    return {
+      settings: p.settings,
+      apartments: mergeById(Array.isArray(p.apartments) ? p.apartments : [], extraApartments),
+      deposits: mergeById(Array.isArray(p.deposits) ? p.deposits : [], extraDeposits),
+      payments: mergeById(Array.isArray(p.payments) ? p.payments : [], extraPayments),
+      waterLedger: mergeById(Array.isArray(p.waterLedger) ? p.waterLedger : [], extraWaterLedger),
+      waterAssessments: mergeById(
+        Array.isArray(p.waterAssessments) ? p.waterAssessments : [],
+        extraWaterAssessments
+      ),
+      generalLedger: mergeById(
+        Array.isArray(p.generalLedger) ? p.generalLedger : [],
+        extraGeneralLedger
+      ),
+      invoices: mergeById(Array.isArray(p.invoices) ? p.invoices : [], extraInvoices),
+      suppressedDepositYieldIds: Array.isArray(p.suppressedDepositYieldIds)
+        ? p.suppressedDepositYieldIds
+        : [],
+      _savedAt: maxUpdatedAt || snapshotRow.updated_at || new Date().toISOString(),
+    };
+  }
+
   return {
-    ...(apartments.length > 0 ? { apartments } : {}),
-    ...(deposits.length > 0 ? { deposits } : {}),
-    ...(payments.length > 0 ? { payments } : {}),
-    ...(waterLedger.length > 0 ? { waterLedger } : {}),
-    ...(waterAssessments.length > 0 ? { waterAssessments } : {}),
-    ...(generalLedger.length > 0 ? { generalLedger } : {}),
-    ...(invoices.length > 0 ? { invoices } : {}),
-    _savedAt: new Date().toISOString(),
+    ...(extraApartments.length > 0 ? { apartments: extraApartments } : {}),
+    ...(extraDeposits.length > 0 ? { deposits: extraDeposits } : {}),
+    ...(extraPayments.length > 0 ? { payments: extraPayments } : {}),
+    ...(extraWaterLedger.length > 0 ? { waterLedger: extraWaterLedger } : {}),
+    ...(extraWaterAssessments.length > 0 ? { waterAssessments: extraWaterAssessments } : {}),
+    ...(extraGeneralLedger.length > 0 ? { generalLedger: extraGeneralLedger } : {}),
+    ...(extraInvoices.length > 0 ? { invoices: extraInvoices } : {}),
+    _savedAt: maxUpdatedAt || new Date().toISOString(),
   };
 }
