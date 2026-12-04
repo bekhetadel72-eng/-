@@ -1,0 +1,6 @@
+{
+  "name": "حسابات عمارة أولاد الملك",
+  "description": "منظومة محاسبية متكاملة لإدارة حسابات واشتراكات وودائع سكان عمارة أولاد الملك - 9 ش القضاعي، الساحل، شبرا مصر، القاهرة",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
