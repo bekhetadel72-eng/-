@@ -491,8 +491,36 @@ export const BuildingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       });
 
       if (result.data) {
-        applyFetchedData(result.data);
-        setSyncStatus('synced');
+        const localSavedAt = !isServerSupabase
+          ? localStorage.getItem(`${STORAGE_KEY}_saved_at`)
+          : null;
+        if (
+          !isServerSupabase &&
+          localSavedAt &&
+          isNewerTimestamp(localSavedAt, result.data._savedAt)
+        ) {
+          // Server container restarted with an older snapshot; preserve newer local edits and re-upload to server
+          const currentPayload = buildCurrentPayload();
+          lastFetchedSavedAtRef.current = localSavedAt;
+          setLastSavedAt(localSavedAt);
+          const postRes = await fetch('/api/building-data', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(currentPayload),
+          });
+          const resPost = await postRes.json();
+          setSyncStatus(resPost.success ? 'synced' : 'error');
+        } else {
+          applyFetchedData(result.data);
+          if (!isServerSupabase && result.data._savedAt) {
+            try {
+              localStorage.setItem(`${STORAGE_KEY}_saved_at`, result.data._savedAt);
+            } catch {
+              // ignore storage quota errors
+            }
+          }
+          setSyncStatus('synced');
+        }
       } else if (!isServerSupabase) {
         // Initialize server disk on first run when Supabase is not configured
         const initialPayload = buildCurrentPayload();
@@ -503,8 +531,15 @@ export const BuildingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         });
         const resPost = await postRes.json();
         if (resPost.success) {
+          const nowIso = new Date().toISOString();
+          lastFetchedSavedAtRef.current = nowIso;
+          try {
+            localStorage.setItem(`${STORAGE_KEY}_saved_at`, nowIso);
+          } catch {
+            // ignore
+          }
           setSyncStatus('synced');
-          setLastSavedAt(new Date().toISOString());
+          setLastSavedAt(nowIso);
         }
       } else {
         setSyncStatus('synced');
@@ -783,6 +818,13 @@ export const BuildingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return;
     }
 
+    const editTimestamp = new Date().toISOString();
+    try {
+      localStorage.setItem(`${STORAGE_KEY}_saved_at`, editTimestamp);
+    } catch {
+      // ignore
+    }
+
     setSyncStatus('saving');
     const timer = setTimeout(() => {
       const payload = buildCurrentPayload();
@@ -790,6 +832,7 @@ export const BuildingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       fetch('/api/building-data', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        keepalive: true,
         body: JSON.stringify(payload),
       })
         .then(r => r.json())
@@ -797,6 +840,11 @@ export const BuildingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           if (res.success) {
             const savedNow = new Date().toISOString();
             lastFetchedSavedAtRef.current = savedNow;
+            try {
+              localStorage.setItem(`${STORAGE_KEY}_saved_at`, savedNow);
+            } catch {
+              // ignore
+            }
             setSyncStatus('synced');
             setLastSavedAt(savedNow);
           } else {
@@ -806,7 +854,7 @@ export const BuildingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         .catch(() => {
           setSyncStatus('error');
         });
-    }, 600);
+    }, 150);
 
     return () => clearTimeout(timer);
   }, [
